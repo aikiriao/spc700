@@ -292,10 +292,7 @@ fn pitch_bend_ratio_to_pitch_bend(pitch_bend_ratio: f32) -> u16 {
 
 impl MIDIOutputWithStatusByte {
     /// チャンネルメッセージを追加
-    fn push_channel_message(&mut self, mute: bool, data: &[u8]) {
-        if mute {
-            return;
-        }
+    fn push_channel_message(&mut self, data: &[u8]) {
         assert!(data.len() <= 3);
         assert!(self.message.num_messages < MAX_NUM_MIDI_OUTPUT_MESSAGES);
 
@@ -351,49 +348,46 @@ impl MIDIVoiceRegister {
         channel_status: &mut [ChannelPlaybackStatus; 16],
         out: &mut MIDIOutputWithStatusByte,
     ) {
+        let param = &srn_map[self.sample_source];
+        let program = param.program;
+        let ch_routing = param.channel_routing[self.channel as usize];
+        let channel = ch_routing & 0x7F;
+        let mute = self.ch_mute || param.mute || (ch_routing & 0x80) != 0;
+
         // キーオンが入ったとき
         if self.keyon {
             self.keyon = false;
             // キーオフが漏れていた場合はノートオフを送信
+            // ミュートされていても前の音が残っている場合があるためミュートは無視
             if self.noteon {
-                let param = &srn_map[self.status.sample_source];
-                let mute = self.ch_mute
-                    || param.mute
-                    || (param.channel_routing[self.channel as usize] & 0x80) != 0;
-                out.push_channel_message(
-                    mute,
-                    &[MIDIMSG_NOTE_OFF | self.status.channel, self.status.note, 0],
-                );
+                out.push_channel_message(&[
+                    MIDIMSG_NOTE_OFF | self.status.channel,
+                    self.status.note,
+                    0,
+                ]);
+                self.noteon = false;
             }
             // エンベロープ設定
             self.eg.keyon();
             // ノートオン
-            let param = &srn_map[self.sample_source];
-            let program = param.program;
-            let ch_routing = param.channel_routing[self.channel as usize];
-            let channel = ch_routing & 0x7F;
-            let mute = self.ch_mute || param.mute || (ch_routing & 0x80) != 0;
             let ch_status = &mut channel_status[channel as usize];
             if program <= 0x7F {
                 // 音色が変わっていたらプログラムチェンジを送信
-                if program != ch_status.program {
-                    out.push_channel_message(mute, &[MIDIMSG_PROGRAM_CHANGE | channel, program]);
+                if !mute && program != ch_status.program {
+                    out.push_channel_message(&[MIDIMSG_PROGRAM_CHANGE | channel, program]);
                     ch_status.program = program;
                 }
                 // ピッチベンドセンシティビティ設定
-                if param.pitch_bend_sensitibity != ch_status.pitch_bend_sensitibity {
+                if !mute && param.pitch_bend_sensitibity != ch_status.pitch_bend_sensitibity {
                     let first_byte = MIDIMSG_CONTROL_CHANGE | channel;
-                    out.push_channel_message(mute, &[first_byte, MIDICC_RPN_MSB, 0x00]);
-                    out.push_channel_message(mute, &[first_byte, MIDICC_RPN_LSB, 0x00]);
-                    out.push_channel_message(
-                        mute,
-                        &[
-                            first_byte,
-                            MIDICC_RPN_DATA_ENTRY_LSB,
-                            param.pitch_bend_sensitibity,
-                        ],
-                    );
-                    out.push_channel_message(mute, &[first_byte, MIDICC_RPN_DATA_ENTRY_MSB, 0]);
+                    out.push_channel_message(&[first_byte, MIDICC_RPN_MSB, 0x00]);
+                    out.push_channel_message(&[first_byte, MIDICC_RPN_LSB, 0x00]);
+                    out.push_channel_message(&[
+                        first_byte,
+                        MIDICC_RPN_DATA_ENTRY_LSB,
+                        param.pitch_bend_sensitibity,
+                    ]);
+                    out.push_channel_message(&[first_byte, MIDICC_RPN_DATA_ENTRY_MSB, 0]);
                     ch_status.pitch_bend_sensitibity = param.pitch_bend_sensitibity;
                 }
             }
@@ -404,22 +398,22 @@ impl MIDIVoiceRegister {
             } else {
                 param.fixed_volume
             };
-            if noteon_volume != ch_status.volume {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_CONTROL_CHANGE | channel,
-                        MIDICC_CHANNEL_VOLUME,
-                        noteon_volume,
-                    ],
-                );
+            if !mute && noteon_volume != ch_status.volume {
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | channel,
+                    MIDICC_CHANNEL_VOLUME,
+                    noteon_volume,
+                ]);
+                ch_status.volume = noteon_volume;
             }
             let noteon_pan = if param.auto_pan { pan } else { param.fixed_pan };
-            if noteon_pan != ch_status.pan {
-                out.push_channel_message(
-                    mute,
-                    &[MIDIMSG_CONTROL_CHANGE | channel, MIDICC_PANPOT, noteon_pan],
-                );
+            if !mute && noteon_pan != ch_status.pan {
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | channel,
+                    MIDICC_PANPOT,
+                    noteon_pan,
+                ]);
+                ch_status.pan = noteon_pan;
             }
             // リバーブセンド
             let noteon_reverb_send = if param.echo_as_reverb_send {
@@ -431,27 +425,23 @@ impl MIDIVoiceRegister {
             } else {
                 param.fixed_reverb_send
             };
-            if noteon_reverb_send != ch_status.reverb_send {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_CONTROL_CHANGE | channel,
-                        MIDICC_REVERB_DEPTH,
-                        noteon_reverb_send,
-                    ],
-                );
+            if !mute && noteon_reverb_send != ch_status.reverb_send {
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | channel,
+                    MIDICC_REVERB_DEPTH,
+                    noteon_reverb_send,
+                ]);
+                ch_status.reverb_send = noteon_reverb_send;
             }
             // コーラスセンド
             let noteon_chorus_send = param.chorus_send;
-            if noteon_chorus_send != ch_status.chorus_send {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_CONTROL_CHANGE | channel,
-                        MIDICC_CHORUS_DEPTH,
-                        noteon_chorus_send,
-                    ],
-                );
+            if !mute && noteon_chorus_send != ch_status.chorus_send {
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | channel,
+                    MIDICC_CHORUS_DEPTH,
+                    noteon_chorus_send,
+                ]);
+                ch_status.chorus_send = noteon_chorus_send;
             }
             // エクスプレッション
             let noteon_expression = if param.output_envelope {
@@ -465,26 +455,22 @@ impl MIDIVoiceRegister {
             } else {
                 0x7F
             };
-            if noteon_expression != ch_status.expression {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_CONTROL_CHANGE | channel,
-                        MIDICC_EXPRESSION,
-                        noteon_expression,
-                    ],
-                );
+            if !mute && noteon_expression != ch_status.expression {
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | channel,
+                    MIDICC_EXPRESSION,
+                    noteon_expression,
+                ]);
+                ch_status.expression = noteon_expression;
             }
             // ピッチベンド（基準ピッチベンド値から変わっていれば）
-            if NOTEON_PITCH_BEND != ch_status.pitch_bend {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_PITCH_BEND | channel,
-                        (NOTEON_PITCH_BEND & 0x7F) as u8, // LSB
-                        ((NOTEON_PITCH_BEND >> 7) & 0x7F) as u8, // MSB
-                    ],
-                );
+            if !mute && NOTEON_PITCH_BEND != ch_status.pitch_bend {
+                out.push_channel_message(&[
+                    MIDIMSG_PITCH_BEND | channel,
+                    (NOTEON_PITCH_BEND & 0x7F) as u8,        // LSB
+                    ((NOTEON_PITCH_BEND >> 7) & 0x7F) as u8, // MSB
+                ]);
+                ch_status.pitch_bend = NOTEON_PITCH_BEND;
             }
             // ノートオン発行
             let note = if program < 0x80 {
@@ -492,37 +478,28 @@ impl MIDIVoiceRegister {
             } else {
                 program - 0x80
             };
-            out.push_channel_message(
-                mute,
-                &[MIDIMSG_NOTE_ON | channel, note, param.noteon_velocity],
-            );
-            ch_status.volume = noteon_volume;
-            ch_status.pan = noteon_pan;
-            ch_status.reverb_send = noteon_reverb_send;
-            ch_status.chorus_send = noteon_chorus_send;
-            ch_status.expression = noteon_expression;
-            ch_status.pitch_bend = NOTEON_PITCH_BEND;
-            self.status.note = note;
-            self.status.sample_source = self.sample_source;
-            self.status.channel = channel;
-            self.status.pitch_bend_base = self.pitch;
-            self.noteon_drum = program >= 0x80;
-            self.noteon = true;
+            if !mute {
+                out.push_channel_message(&[MIDIMSG_NOTE_ON | channel, note, param.noteon_velocity]);
+                self.status.note = note;
+                self.status.sample_source = self.sample_source;
+                self.status.channel = channel;
+                self.status.pitch_bend_base = self.pitch;
+                self.noteon_drum = program >= 0x80;
+                self.noteon = true;
+            }
         }
 
         // キーオフが入ったとき
         if self.keyoff {
             self.keyoff = false;
             // ノートオフ
+            // ミュートされていても前の音が残っている場合があるためミュートは無視
             if self.noteon {
-                let param = &srn_map[self.status.sample_source];
-                let mute = self.ch_mute
-                    || param.mute
-                    || (param.channel_routing[self.channel as usize] & 0x80) != 0;
-                out.push_channel_message(
-                    mute,
-                    &[MIDIMSG_NOTE_OFF | self.status.channel, self.status.note, 0],
-                );
+                out.push_channel_message(&[
+                    MIDIMSG_NOTE_OFF | self.status.channel,
+                    self.status.note,
+                    0,
+                ]);
                 self.noteon = false;
             }
         }
@@ -532,46 +509,37 @@ impl MIDIVoiceRegister {
 
         // 再生パラメータ更新（過剰に送ると遅延するので間引く）
         let param = &srn_map[self.status.sample_source];
-        if self.noteon && param.update_parameter_after_noteon && playback_parameter_update {
+        let ch_routing = param.channel_routing[self.channel as usize];
+        let mute = self.ch_mute || param.mute || (ch_routing & 0x80) != 0;
+        if !mute && self.noteon && param.update_parameter_after_noteon && playback_parameter_update
+        {
             let ch_status = &mut channel_status[self.status.channel as usize];
-            let mute = self.ch_mute
-                || param.mute
-                || (param.channel_routing[self.channel as usize] & 0x80) != 0;
             // エクスプレッション（エンベロープ）
             let expression = gain_to_midi_volume(volume_curve, self.eg.gain as f32 / 16.0);
             if ch_status.expression != expression && param.output_envelope {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_CONTROL_CHANGE | self.status.channel,
-                        MIDICC_EXPRESSION,
-                        expression,
-                    ],
-                );
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | self.status.channel,
+                    MIDICC_EXPRESSION,
+                    expression,
+                ]);
                 ch_status.expression = expression;
             }
             // ボリューム・パン
             let (volume, pan) = lrvolume_to_volume_and_pan(volume_curve, &self.volume);
             if ch_status.volume != volume && param.auto_volume {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_CONTROL_CHANGE | self.status.channel,
-                        MIDICC_CHANNEL_VOLUME,
-                        volume,
-                    ],
-                );
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | self.status.channel,
+                    MIDICC_CHANNEL_VOLUME,
+                    volume,
+                ]);
                 ch_status.volume = volume;
             }
             if ch_status.pan != pan && param.auto_pan {
-                out.push_channel_message(
-                    mute,
-                    &[
-                        MIDIMSG_CONTROL_CHANGE | self.status.channel,
-                        MIDICC_PANPOT,
-                        pan,
-                    ],
-                );
+                out.push_channel_message(&[
+                    MIDIMSG_CONTROL_CHANGE | self.status.channel,
+                    MIDICC_PANPOT,
+                    pan,
+                ]);
                 ch_status.pan = pan;
             }
             // ピッチベンド
@@ -584,28 +552,23 @@ impl MIDIVoiceRegister {
                 if param.retrigger_noteon_on_exceed_pitch_bend_width && pitch_bend_ratio.abs() > 1.0
                 {
                     // ピッチベンドがピッチベンド幅を越えていたらノートオンを打ちなおす
-                    out.push_channel_message(
-                        mute,
-                        &[MIDIMSG_NOTE_OFF | self.status.channel, self.status.note, 0],
-                    );
+                    out.push_channel_message(&[
+                        MIDIMSG_NOTE_OFF | self.status.channel,
+                        self.status.note,
+                        0,
+                    ]);
                     // ノートオン時のピッチに設定し直す
-                    out.push_channel_message(
-                        mute,
-                        &[
-                            MIDIMSG_PITCH_BEND | self.status.channel,
-                            (NOTEON_PITCH_BEND & 0x7F) as u8, // LSB
-                            ((NOTEON_PITCH_BEND >> 7) & 0x7F) as u8, // MSB
-                        ],
-                    );
+                    out.push_channel_message(&[
+                        MIDIMSG_PITCH_BEND | self.status.channel,
+                        (NOTEON_PITCH_BEND & 0x7F) as u8, // LSB
+                        ((NOTEON_PITCH_BEND >> 7) & 0x7F) as u8, // MSB
+                    ]);
                     let note = pitch_to_note(param.center_note, self.pitch);
-                    out.push_channel_message(
-                        mute,
-                        &[
-                            MIDIMSG_NOTE_ON | self.status.channel,
-                            note,
-                            param.noteon_velocity,
-                        ],
-                    );
+                    out.push_channel_message(&[
+                        MIDIMSG_NOTE_ON | self.status.channel,
+                        note,
+                        param.noteon_velocity,
+                    ]);
                     ch_status.pitch_bend = NOTEON_PITCH_BEND;
                     self.status.note = note;
                     self.status.pitch_bend_base = self.pitch;
@@ -614,14 +577,11 @@ impl MIDIVoiceRegister {
                     let pitch_bend = pitch_bend_ratio_to_pitch_bend(pitch_bend_ratio);
                     if ch_status.pitch_bend != pitch_bend {
                         // 7bitを2分割
-                        out.push_channel_message(
-                            mute,
-                            &[
-                                MIDIMSG_PITCH_BEND | self.status.channel,
-                                (pitch_bend & 0x7F) as u8,        // LSB
-                                ((pitch_bend >> 7) & 0x7F) as u8, // MSB
-                            ],
-                        );
+                        out.push_channel_message(&[
+                            MIDIMSG_PITCH_BEND | self.status.channel,
+                            (pitch_bend & 0x7F) as u8,        // LSB
+                            ((pitch_bend >> 7) & 0x7F) as u8, // MSB
+                        ]);
                         ch_status.pitch_bend = pitch_bend;
                     }
                 }
@@ -880,7 +840,8 @@ impl SPCDSP for MIDIDSP {
                         self.voice[ch].volume[1] = value as i8;
                     }
                     DSP_ADDRESS_V0PITCHL => {
-                        self.voice[ch].pitch = ((self.voice[ch].pitch & 0xFF00) | (value as u16)) & 0x3FFF;
+                        self.voice[ch].pitch =
+                            ((self.voice[ch].pitch & 0xFF00) | (value as u16)) & 0x3FFF;
                     }
                     DSP_ADDRESS_V0PITCHH => {
                         self.voice[ch].pitch =
